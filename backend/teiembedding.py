@@ -1,7 +1,6 @@
 from itertools import islice
 
 import httpx2
-from langchain_core.embeddings import Embeddings
 from pydantic import BaseModel
 
 
@@ -13,7 +12,7 @@ def batched(iterable, n):
         yield batch
 
 
-class TextEmbeddingsInference(BaseModel, Embeddings):
+class TextEmbeddingsInference(BaseModel):
     url: str
     """Url of text embeddings inference server"""
     normalize: bool = True

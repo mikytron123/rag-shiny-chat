@@ -1,5 +1,3 @@
-import json
-
 import httpx2
 import msgspec
 from appconfig import config
@@ -8,19 +6,19 @@ from shiny import App, Inputs, Outputs, Session, ui
 
 SERVER_HOST = config.server_host
 SERVER_PORT = config.server_port
-client = httpx2.AsyncClient(timeout=120)
+client = httpx2.Client(base_url=f"http://{SERVER_HOST}:{SERVER_PORT}", timeout=120)
 
 decoder = msgspec.json.Decoder(type=ModelSchema)
 
 # Get available models from the server
-r = httpx2.get(f"http://{SERVER_HOST}:{SERVER_PORT}/models")
+r = client.get("/models")
 choices = decoder.decode(r.content).models
 
 app_ui = ui.page_fluid(
     ui.panel_title("LLM RAG chat bot"),
     ui.layout_sidebar(
         ui.sidebar(
-            ui.input_select(id="model", label="Ollama models", choices=choices),
+            ui.input_select(id="model", label="Llama cpp models", choices=choices),
             ui.input_slider(
                 id="input_temp",
                 label="Temperature",
@@ -38,33 +36,34 @@ app_ui = ui.page_fluid(
 
 
 def server(input: Inputs, output: Outputs, session: Session) -> None:
-    chat = ui.Chat(id="chat", tokenizer=None)
+    chat = ui.Chat(id="chat")
 
-    async def response_to_iterator(r: httpx2.Response):
+    async def response_to_iterator(payload: dict):
         links_list: list[str] = []
-        async for message in r.aiter_bytes():
-            data_dict = json.loads(message.decode())
-            if "completion" in data_dict:
-                yield data_dict["completion"]
-            links_list = data_dict.get("links", [])
-        yield "\n\nCitations\n"
-        for link in links_list:
-            yield f"- {link}\n"
+        with client.sse("/llm/stream", method="POST", json=payload) as source:
+            for idx, event in enumerate(source):
+                event_json = event.json()
+                if event.event == "completion":
+                    yield event_json["completion"]
+                elif event.event == "links":
+                    links_list = event_json["links"]
+                else:
+                    raise ValueError(f"unhandled event {event.event}")
+            yield "\n\nCitations\n"
+            for link in links_list:
+                yield f"- {link}\n"
 
     @chat.on_user_submit
     async def _():
-        query = chat.user_input()
+        result = chat.user_input()
+        if result is not None:
+            query, _ = result
         payload = {
             "model": input.model(),
             "temperature": input.input_temp(),
             "prompt": query,
         }
-
-        req = client.build_request(
-            "POST", f"http://{SERVER_HOST}:{SERVER_PORT}/llm/stream", json=payload
-        )
-        r = await client.send(req, stream=True)
-        response_iter = response_to_iterator(r)
+        response_iter = response_to_iterator(payload)
         await chat.append_message_stream(response_iter)
 
 
