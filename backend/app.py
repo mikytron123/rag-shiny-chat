@@ -1,32 +1,35 @@
-import io
+import asyncio
 from collections.abc import AsyncGenerator
 
+import httpx2
+import msgspec
 from appconfig import config
-from constants import alpha, collection_name, k, system_prompt
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables.config import RunnableConfig
-from langchain_ollama import OllamaLLM
-from langchain_weaviate.vectorstores import WeaviateVectorStore
-from langchain_classic.chains.combine_documents import create_stuff_documents_chain
-from langchain_classic.chains.retrieval import create_retrieval_chain
+from constants import alpha, collection_name, k
+from haystack import Pipeline
+from haystack.components.builders import ChatPromptBuilder
+from haystack.dataclasses import ChatMessage, StreamingChunk
+from haystack_integrations.components.embedders.huggingface_api import (
+    HuggingFaceAPITextEmbedder,
+)
+from haystack_integrations.components.retrievers.weaviate import WeaviateHybridRetriever
+from haystack_integrations.document_stores.weaviate import WeaviateDocumentStore
 from litestar import Litestar, get, post
 from litestar.datastructures import State
 from litestar.exceptions import HTTPException
-from litestar.response import Stream
+from litestar.params import JSONBody
+from litestar.response import ServerSentEvent, ServerSentEventMessage
 from litestar.serialization import encode_json
+from llama_cpp import LlamaCppChatGenerator
 from pydantic import BaseModel, Field
 from redistore import RedisStore
-from shared.api_models import LlmCompletionSchema, ModelSchema
-from teiembedding import TextEmbeddingsInference
+from shared.api_models import LllamaCppModels, LlmCompletionSchema, ModelSchema
 from telemetry import Telemetry
-from utils import get_num_tokens
 from weaviatestore import WeaviateStore
 
-import ollama
 import weaviate
 
-OLLAMA_HOST = config.ollama_host
-OLLAMA_PORT = config.ollama_port
+LLAMA_CPP_HOST = config.llama_cpp_host
+LLAMA_CPP_PORT = config.llama_cpp_port
 WEAVIATE_HOST = config.weaviate_host
 WEAVIATE_PORT = config.weaviate_port
 TEI_HOST = config.tei_host
@@ -35,7 +38,6 @@ REDIS_HOST = config.redis_host
 REDIS_PORT = config.redis_port
 EMBEDDING_MODEL = config.model
 LLM = config.llm
-TELEMETRY_ENABLED = config.telemetry_enabled
 
 
 class Parameters(BaseModel):
@@ -44,61 +46,94 @@ class Parameters(BaseModel):
     prompt: str
 
 
-def on_startup(app: Litestar):
+def on_startup(app: Litestar)->None:
     """Initializes database and clients on startup"""
 
-    app.state.telemetry = Telemetry()
-    app.state.telemetry.initialize()
+    app.state.telemetry = telemetry
 
     # Initialize database clients, embedding model, LLM, and guardrails
     db_client = weaviate.connect_to_local(host=WEAVIATE_HOST, port=(WEAVIATE_PORT))
     tei_url = f"http://{TEI_HOST}:{TEI_PORT}"
-    tei_client = TextEmbeddingsInference(url=tei_url, normalize=True)
+    text_embedder = HuggingFaceAPITextEmbedder(
+        api_type="text_embeddings_inference",
+        api_params={"url": tei_url},
+    )
 
     app.state.db_client = WeaviateStore(
         weaviate_client=db_client,
-        tei_client=tei_client,
+        embedding_client=text_embedder,
         embedding_model=EMBEDDING_MODEL,
         llm=LLM,
     )
-    app.state.ollama_client = ollama.Client(host=f"http://{OLLAMA_HOST}:{OLLAMA_PORT}")
+
     app.state.redis_client = RedisStore(host=REDIS_HOST, port=REDIS_PORT)
 
 
-def on_shutdown(app: Litestar):
+def on_shutdown(app: Litestar)->None:
+    telemetry: Telemetry = app.state.telemetry
+    telemetry.flush()
     client: WeaviateStore = app.state.db_client
     client.close()
 
 
-def create_chain(data: Parameters):
-    """Creates langchain rag chain"""
-    client = weaviate.connect_to_local(host=WEAVIATE_HOST, port=(WEAVIATE_PORT))
+def create_template() -> ChatPromptBuilder:
+    template = [
+        ChatMessage.from_system(
+            """You are an AI assistant for answering questions about the Polars python library."""
+        ),
+        ChatMessage.from_user(
+            """You are given the following extracted parts of a long document and a question. Provide a conversational answer.
+            If you don't know the answer, just say "Hmm, I'm not sure." Don't try to make up an answer.
+            If the question is not about Polars, politely inform them that you are tuned to only answer questions about Polars.
+            Question: {{input}}
+            =========
+            {% for doc in documents %}
+                {{ doc.content }}
+            {% endfor %}
+            =========
+            Answer in Markdown"""
+        ),
+    ]
+    prompt_builder = ChatPromptBuilder(template=template, required_variables="*")
+    return prompt_builder
+
+
+def create_chain()->Pipeline:
+    weaviate_url = f"http://{WEAVIATE_HOST}:{WEAVIATE_PORT}"
     tei_url = f"http://{TEI_HOST}:{TEI_PORT}"
-    embeddings = TextEmbeddingsInference(url=tei_url, normalize=True)
+    text_embedder = HuggingFaceAPITextEmbedder(
+        api_type="text_embeddings_inference",
+        api_params={"url": tei_url},
+    )
+    # query_embedding = text_embedder.run(data.prompt)
+    document_store = WeaviateDocumentStore(
+        url=weaviate_url,
+        collection_settings={
+            "class": collection_name,
+        },
+    )
+    retriever = WeaviateHybridRetriever(
+        document_store=document_store,
+        top_k=k,
+        alpha=alpha,
+    )
+    chat_generator = LlamaCppChatGenerator(
+        api_base_url=f"http://{LLAMA_CPP_HOST}:{LLAMA_CPP_PORT}",
+        generation_kwargs={"n_predict": 1024},
+    )
 
-    db = WeaviateVectorStore(
-        client=client, index_name=collection_name, text_key="text", embedding=embeddings
-    )
-    query_embedding = embeddings.embed_query(data.prompt)
-    retriever = db.as_retriever(
-        search_kwargs={"alpha": alpha, "k": k, "vector": query_embedding}
-    )
+    prompt_builer = create_template()
+    rag_pipeline = Pipeline()
+    rag_pipeline.add_component("text_embed", text_embedder)
+    rag_pipeline.add_component("retriever", retriever)
+    rag_pipeline.add_component("prompt_builder", prompt_builer)
+    rag_pipeline.add_component("llm", chat_generator)
 
-    llm = OllamaLLM(
-        base_url=f"http://{OLLAMA_HOST}:{OLLAMA_PORT}",
-        model=data.model,
-        temperature=data.temperature,
-    )
+    rag_pipeline.connect("text_embed.embedding", "retriever.query_embedding")
+    rag_pipeline.connect("retriever", "prompt_builder")
+    rag_pipeline.connect("prompt_builder.prompt", "llm.messages")
 
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", system_prompt),
-            ("human", "{input}"),
-        ]
-    )
-    question_answer_chain = create_stuff_documents_chain(llm, prompt)
-    chain = create_retrieval_chain(retriever, question_answer_chain)
-    return chain
+    return rag_pipeline
 
 
 def retreive_cache(
@@ -112,18 +147,18 @@ def retreive_cache(
         return
 
     cached_data = redis_client.retrieve_data(result[0])
+    if cached_data is None and result[0] != prompt:
+        vec_db_client.insert_vector_cache(prompt)
     return cached_data
 
 
 async def llm_generator(
     state: State,
     data: Parameters,
-) -> AsyncGenerator[bytes, None]:
-    """Generator function to stream LLM responses"""
+) -> AsyncGenerator[ServerSentEventMessage, None]:
+    """Stream completion chunks and retrieved document links as SSE events."""
 
     telemetry = state.telemetry
-    langfuse_handler = telemetry.get_langfuse_handler()
-
     vec_db_client: WeaviateStore = state.db_client
     redis_client: RedisStore = state.redis_client
 
@@ -134,78 +169,97 @@ async def llm_generator(
         completion: str = cached_data.completion
         link_list: list[str] = cached_data.links
 
-        # for token in completion.split():
-        #     yield encode_json({"completion": token})
-        yield encode_json({"completion": completion})
-        yield encode_json({"links": link_list})
-
+        yield ServerSentEventMessage(
+            event="completion", data=encode_json({"completion": completion})
+        )
+        yield ServerSentEventMessage(
+            event="links", data=encode_json({"links": link_list})
+        )
         return
 
-    chain = create_chain(data)
-    link_dict = {}
+    rag_pipeline = create_chain()
+    chunks: asyncio.Queue[str | None] = asyncio.Queue()
 
-    num_input_tokens = get_num_tokens(state.ollama_client, data.model, data.prompt)
-    telemetry.record_prompt_tokens(num_input_tokens)
+    async def streaming_callback(chunk: StreamingChunk) -> None:
+        await chunks.put(chunk.content)
 
-    num_output_tokens = 0
-    completion = ""
-    string_buffer = io.StringIO()
+    async def run_pipeline():
+        try:
+            return await rag_pipeline.run_async(
+                {
+                    "text_embed": {"text": data.prompt},
+                    "retriever": {"query": data.prompt},
+                    "prompt_builder": {"input": data.prompt},
+                    "llm": {
+                        "streaming_callback": streaming_callback,
+                        "generation_kwargs": {"temperature": data.temperature},
+                    },
+                },
+                include_outputs_from={"retriever"},
+            )
+        finally:
+            chunks.put_nowait(None)
 
-    if langfuse_handler is None:
-        config = None
-    else:
-        config = RunnableConfig(callbacks=[langfuse_handler])
+    pipeline_task = asyncio.create_task(run_pipeline())
+    completion_parts: list[str] = []
+    try:
+        chunk = await chunks.get()
+        while chunk is not None:
+            completion_parts.append(chunk)
+            yield ServerSentEventMessage(
+                event="completion", data=encode_json({"completion": chunk})
+            )
+            chunk = await chunks.get()
 
-    async for chunk in chain.astream(
-        {"input": data.prompt},
-        config=config,
-    ):
-        if "answer" in chunk:
-            yield encode_json({"completion": chunk["answer"]})
-            num_output_tokens += 1
-            string_buffer.write(chunk["answer"])
-        elif "context" in chunk:
-            link_dict = {
-                "links": list({doc.metadata["link"] for doc in chunk["context"]})
-            }
+        result = await pipeline_task
+    finally:
+        if not pipeline_task.done():
+            pipeline_task.cancel()
+            try:
+                await pipeline_task
+            except asyncio.CancelledError:
+                pass
 
-    telemetry.record_genai_metrics(
-        input_tokens=num_input_tokens,
-        output_tokens=num_output_tokens,
+    documents = result.get("retriever", {}).get("documents", [])
+    links = list(
+        dict.fromkeys(
+            doc.meta["link"] for doc in documents if doc.meta.get("link") is not None
+        )
+    )
+    completion = "".join(completion_parts)
+    redis_client.store_data(
+        input_string=data.prompt,
+        value={"completion": completion, "links": links},
     )
 
-    completion = string_buffer.getvalue()
-    redis_value = {"completion": completion} | link_dict
-    redis_client.store_data(data.prompt, redis_value)
-
-    yield encode_json(link_dict)
+    yield ServerSentEventMessage(event="links", data=encode_json({"links": links}))
 
 
-@post("/llm/stream", sync_to_thread=False)
+@post("/llm/stream")
 async def post_llm_stream(
     state: State,
-    data: Parameters,
-) -> Stream:
-    return Stream(llm_generator(state, data))
+    data: JSONBody[Parameters],
+) -> ServerSentEvent:
+    return ServerSentEvent(llm_generator(state, data))
 
 
 @get("models")
-async def get_models(state: State) -> ModelSchema:
-    client: ollama.Client = state.ollama_client
-    models_req = client.list()
-    choices = [dd.model for dd in models_req.models if dd.model is not None]
-    return ModelSchema(models=choices)
+async def get_models() -> ModelSchema:
+    with httpx2.Client(base_url=f"http://{LLAMA_CPP_HOST}:{LLAMA_CPP_PORT}") as client:
+        response = client.get("/models").json()
+    models = msgspec.convert(response, LllamaCppModels)
+
+    model_schema = ModelSchema(models=[model.name for model in models.models])
+    return model_schema
 
 
-@post("/llm/invoke", sync_to_thread=False)
+@post("/llm/invoke")
 async def post_llm(
     state: State,
-    data: Parameters,
+    data: JSONBody[Parameters],
 ) -> LlmCompletionSchema:
     try:
         telemetry = state.telemetry
-        langfuse_handler = telemetry.get_langfuse_handler()
-
         vec_db_client: WeaviateStore = state.db_client
         redis_client: RedisStore = state.redis_client
 
@@ -215,31 +269,32 @@ async def post_llm(
             telemetry.record_cache_request()
             return cached_data
 
-        num_input_tokens = get_num_tokens(state.ollama_client, data.model, data.prompt)
-        chain = create_chain(data)
-
-        if langfuse_handler is None:
-            config = None
-        else:
-            config = RunnableConfig(callbacks=[langfuse_handler])
-
-        ans = chain.invoke({"input": data.prompt}, config=config)
-
-        num_output_tokens = get_num_tokens(
-            state.ollama_client, data.model, ans["answer"]
+        rag_pipeline = create_chain()
+        ans = rag_pipeline.run(
+            {
+                "text_embed": {"text": data.prompt},
+                "retriever": {"query": data.prompt},
+                "prompt_builder": {"input": data.prompt},
+                "llm": {
+                    "generation_kwargs": {"temperature": data.temperature},
+                },
+            },
+            include_outputs_from={"retriever"},
         )
-        telemetry.record_genai_metrics(
-            input_tokens=num_input_tokens,
-            output_tokens=num_output_tokens,
+        documents = ans.get("retriever", {}).get("documents", [])
+        links_list = list(
+            dict.fromkeys(
+                doc.meta["link"]
+                for doc in documents
+                if doc.meta.get("link") is not None
+            )
         )
+        completion = ans.get("llm", {}).get("replies", [])[0].text
 
-        links_list = list({doc.metadata["link"] for doc in ans["context"]})
-
-        redis_value = {"completion": ans["answer"], "links": links_list}
+        redis_value = {"completion": completion, "links": links_list}
         redis_client.store_data(input_string=data.prompt, value=redis_value)
 
-        return LlmCompletionSchema(completion=ans["answer"], links=links_list)
-
+        return LlmCompletionSchema(completion=completion, links=links_list)
     except Exception as e:
         print(e)
         raise HTTPException(status_code=400, detail=str(e))

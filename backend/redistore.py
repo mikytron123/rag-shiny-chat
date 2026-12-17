@@ -38,7 +38,7 @@ class RedisStore:
         self.redis.setex(key, expiration_seconds, redis_value)
         return key
 
-    def retrieve_data(self, input_string: str) -> LlmCompletionSchema:
+    def retrieve_data(self, input_string: str) -> LlmCompletionSchema | None:
         """
         Retrieve data from Redis using the hashed key
 
@@ -46,14 +46,14 @@ class RedisStore:
             input_string: The original string used to generate the key
 
         Returns:
-            The stored value or None if not found/expired
+            The stored value, or None if not found or expired
         """
         key = self._get_key_hash(input_string)
         value = self.redis.get(key)
         decoder = msgspec.msgpack.Decoder(type=LlmCompletionSchema)
 
         if value is None:
-            raise ValueError(f"key is missing {input_string}")
+            return None
         assert isinstance(value, bytes)
 
         llm_completion = decoder.decode(value)

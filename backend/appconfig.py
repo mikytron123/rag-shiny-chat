@@ -3,8 +3,8 @@ import environ
 
 @environ.config(prefix="")
 class AppConfig:
-    ollama_host: str = environ.var(default="localhost")
-    ollama_port: str = environ.var()
+    llama_cpp_host: str = environ.var(default="localhost")
+    llama_cpp_port: str = environ.var()
     weaviate_port: int = environ.var(default="localhost", converter=int)
     weaviate_host: str = environ.var()
     tei_host: str = environ.var()
