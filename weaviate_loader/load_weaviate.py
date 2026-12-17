@@ -4,8 +4,8 @@ from typing import Any
 
 import httpx2
 import pandas as pd
-from constants import DOCUMENT_COLLECTION_PROPERTIES
 from appconfig import config
+from constants import DOCUMENT_COLLECTION_PROPERTIES
 from haystack.dataclasses.document import Document
 from haystack_integrations.components.embedders.huggingface_api import (
     HuggingFaceAPIDocumentEmbedder,
@@ -49,7 +49,6 @@ def load_db():
     wait_for_service(f"{weaviate_url}/v1/.well-known/ready", "Weaviate")
     tei_url = f"http://{TEI_HOST}:{TEI_PORT}"
 
-
     weaviate_store = WeaviateDocumentStore(
         url=weaviate_url,
         collection_settings={
@@ -79,9 +78,7 @@ def load_db():
 
     for node in nodes:
         node_text = node.get_content(metadata_mode=MetadataMode.NONE)
-        meta = node.metadata | {
-            "text": node_text
-        }
+        meta = node.metadata | {"text": node_text}
         for date_field in ("creation_date", "last_modified_date"):
             if meta.get(date_field) is not None:
                 meta[date_field] = pd.to_datetime(
