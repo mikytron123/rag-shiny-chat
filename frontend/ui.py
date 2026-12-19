@@ -41,8 +41,8 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
     async def response_to_iterator(payload: dict):
         links_list: list[str] = []
         with client.sse("/llm/stream", method="POST", json=payload) as source:
-            for idx, event in enumerate(source):
-                event_json = event.json()
+            for event in (source):
+                event_json = dict(event.json())
                 if event.event == "completion":
                     yield event_json["completion"]
                 elif event.event == "links":
