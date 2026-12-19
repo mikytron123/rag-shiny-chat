@@ -22,8 +22,10 @@ services:
     depends_on:
       weaviate-loader:
         condition: service_completed_successfully
-      ollama:
-        condition: service_started
+      llama-cpp:
+        condition: service_healthy
+      # mock-llama-cpp:
+      #   condition: service_started
       weaviate:
         condition: service_started
       valkey:
@@ -38,7 +40,7 @@ services:
     depends_on:
       - weaviate
       - text-embeddings-inference
-    build: 
+    build:
       context: ./weaviate_loader
     env_file:
       - .env
@@ -91,12 +93,12 @@ services:
               count: all
               capabilities:
                   - gpu
-  
+
   prometheus:
     build: ./Prometheus
     ports:
       - "9090:9090"
-  
+
   grafana:
     depends_on:
       - prometheus
@@ -115,5 +117,3 @@ volumes:
   weaviate_data:
   ollama_data:
   embed_data:
-
-
