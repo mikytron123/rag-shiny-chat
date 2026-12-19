@@ -20,6 +20,11 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+
+  mock-llama-cpp:
+    build:
+      context: ./mock_llama_cpp
+
   server:
     build:
       context: ./backend
