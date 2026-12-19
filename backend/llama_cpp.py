@@ -28,12 +28,9 @@ class ChatCompletion(BaseModel):
 
     index: int
     content: str
-    tokens: list
-    id_slot: int
     stop: bool
     model: str
     stop_type: str
-    generation_settings: dict
 
 
 class Stream(BaseModel):
@@ -41,11 +38,8 @@ class Stream(BaseModel):
 
     index: int
     content: str
-    tokens: list[int]
     stop: bool
-    id_slot: int
-    tokens_predicted: int
-    tokens_evaluated: int
+
 
 
 @component
@@ -256,8 +250,7 @@ class LlamaCppChatGenerator:
             completions = [
                 ChatMessage.from_assistant(
                     text=chat_completion.content,
-                    meta=chat_completion.generation_settings
-                    | {"stop_type": chat_completion.stop_type},
+                    meta={"stop_type": chat_completion.stop_type},
                 )
             ]
 
@@ -331,8 +324,7 @@ class LlamaCppChatGenerator:
             completions = [
                 ChatMessage.from_assistant(
                     text=chat_completion.content,
-                    meta=chat_completion.generation_settings
-                    | {"stop_type": chat_completion.stop_type},
+                    meta={"stop_type": chat_completion.stop_type},
                 )
             ]
 
@@ -372,10 +364,7 @@ class LlamaCppChatGenerator:
         is_streaming = streaming_callback is not None
         if is_streaming:
             generation_kwargs.setdefault("stream_options", {"include_usage": True})
-        num_responses = generation_kwargs.pop("n", 1)
 
-        if is_streaming and num_responses > 1:
-            raise ValueError("Cannot stream multiple responses, please set n=1.")
         response_format = generation_kwargs.pop("response_format", None)
 
         # Adapt ChatMessage instances to the format expected by llama.cpp.
@@ -384,7 +373,6 @@ class LlamaCppChatGenerator:
 
         base_args = {
             "prompt": formatted_messages,
-            "n": num_responses,
             **self._adapt_generation_kwargs(generation_kwargs=generation_kwargs),
         }
 
@@ -516,6 +504,8 @@ class LlamaCppChatGenerator:
             source.response.raise_for_status()
             async for event in source:
                 stream = Stream.model_validate(event.json())
+                if stream.stop and not stream.content:
+                    break
                 chunk = StreamingChunk(
                     content=stream.content,
                     component_info=component_info,
@@ -523,8 +513,7 @@ class LlamaCppChatGenerator:
                 )
                 chunks.append(chunk)
                 await _invoke_streaming_callback(callback, chunk)
-                if stream.stop:
-                    break
+
 
         return [self._convert_streaming_chunks_to_chat_message(chunks=chunks)]
 
