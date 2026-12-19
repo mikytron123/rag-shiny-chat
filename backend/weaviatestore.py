@@ -1,8 +1,10 @@
 import datetime
 
 from constants import cache_collection_name
+from haystack_integrations.components.embedders.huggingface_api import (
+    HuggingFaceAPITextEmbedder,
+)
 from pydantic import BaseModel, ConfigDict
-from teiembedding import TextEmbeddingsInference
 from weaviate.classes.query import Filter
 
 import weaviate
@@ -11,7 +13,7 @@ import weaviate
 class WeaviateStore(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     weaviate_client: weaviate.WeaviateClient
-    tei_client: TextEmbeddingsInference
+    embedding_client: HuggingFaceAPITextEmbedder
     embedding_model: str
     llm: str
 
@@ -25,9 +27,7 @@ class WeaviateStore(BaseModel):
             List of matching text in the vector db
         """
 
-        last_24h = datetime.datetime.now(datetime.UTC) - datetime.timedelta(
-            hours=24
-        )
+        last_24h = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=24)
         filter_date = Filter.by_property("last_modified_date").greater_than(last_24h)
         filter_embedding = Filter.by_property("embedding_model").equal(
             self.embedding_model
@@ -36,7 +36,7 @@ class WeaviateStore(BaseModel):
 
         collection = self.weaviate_client.collections.get(cache_collection_name)
 
-        vec = self.tei_client.embed_query(text)
+        vec = self.embedding_client.run(text)["embedding"]
 
         result = collection.query.near_vector(
             vec,
@@ -50,9 +50,7 @@ class WeaviateStore(BaseModel):
 
         collection.data.update(
             uuid=update_id,
-            properties={
-                "last_modified_date": datetime.datetime.now(datetime.UTC)
-            },
+            properties={"last_modified_date": datetime.datetime.now(datetime.UTC)},
         )
         return [str(result.objects[0].properties["query"])]
 
@@ -63,7 +61,7 @@ class WeaviateStore(BaseModel):
             text: string to store into db
 
         """
-        vec = self.tei_client.embed_query(text)
+        vec = self.embedding_client.run(text)["embedding"]
 
         collection = self.weaviate_client.collections.get(cache_collection_name)
         current_time = datetime.datetime.now(datetime.UTC)

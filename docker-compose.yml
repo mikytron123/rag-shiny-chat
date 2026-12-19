@@ -1,11 +1,18 @@
-include:
-  - docker-compose.langfuse.yml
+# include:
+#   - docker-compose.langfuse.yml
 services:
-  ollama:
-    build: ./ollama
+  llama-cpp:
+    build: ./llama.cpp
     volumes:
-      - ollama_data:/root/.ollama
+      - llama_cpp_data:/root/.cache/huggingface/hub
     env_file: ".env"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9931/health"]
+      interval: 30s
+      timeout: 30s
+      retries: 10
+    ports:
+      - 9931:9931
     deploy:
       resources:
         reservations:
@@ -58,7 +65,7 @@ services:
     build: ./weaviate
     depends_on:
       - text-embeddings-inference
-      - prometheus
+#      - prometheus
     ports:
     - "${WEAVIATE_PORT}:${WEAVIATE_PORT}"
     - "50051:50051"
@@ -74,17 +81,18 @@ services:
       DEFAULT_VECTORIZER_MODULE: 'none'
       ENABLE_MODULES: ''
       CLUSTER_HOSTNAME: 'node1'
-      PROMETHEUS_MONITORING_ENABLED: 'true'
+      PROMETHEUS_MONITORING_ENABLED: 'false'
 
   text-embeddings-inference:
-    ports:
-      - ${TEI_PORT}:${TEI_PORT}
+#     ports:
+#       - ${TEI_PORT}:${TEI_PORT}
     volumes:
         - embed_data:/data
-    image: ghcr.io/huggingface/text-embeddings-inference:turing-1.5
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10
     env_file:
       - .env
     command: --model-id $MODEL --pooling mean --port ${TEI_PORT}
+<<<<<<< HEAD
     deploy:
       resources:
         reservations:
@@ -94,6 +102,27 @@ services:
               capabilities:
                   - gpu
 
+=======
+#     deploy:
+#       resources:
+#         reservations:
+#           devices:
+#             - driver: nvidia
+#               count: all
+#               capabilities:
+#                   - gpu
+  valkey:
+    image: valkey/valkey:latest
+#     restart: always
+    ports:
+      - 127.0.0.1:6379:6379
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+      
+>>>>>>> 2814235bb5ad9627c13ce7f63248f9f3ba20554d
   prometheus:
     build: ./Prometheus
     ports:
@@ -115,5 +144,5 @@ services:
 
 volumes:
   weaviate_data:
-  ollama_data:
+  llama_cpp_data:
   embed_data:

@@ -6,3 +6,6 @@ lint:
 
 format:
     black .
+
+startpod:
+    devpod up . --devcontainer-path .devcontainer/devcontainer.json --ide none
